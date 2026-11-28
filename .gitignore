@@ -1,0 +1,4 @@
+out/
+bundle.tar.gz
+node_modules/
+*.log
