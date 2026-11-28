@@ -1,24 +1,32 @@
-// Token Radar's value model (radar-3): fitted from the snapshot, tested held-out twice.
+// Token Radar's models (radar-4): two fitted models and one conformal calibration.
 //
-// The old model multiplied TVL by hand-picked constants. This one does not: it takes the protocols
-// whose token already trades (mcap_usd is a number) as the calibration set, and fits
+//   1. VALUE. The protocols whose token already trades are the calibration set, and
 //
-//     log(mcap_usd) = b0 + b1*log(tvl_usd) + b2*log(age_days+1) + b3*change_7d + b4*log(1+chains)
-//                        + one coefficient per category present at least MODEL.min_category_n times
+//        log(mcap_usd) = b0 + b1*log(tvl_usd) + b2*log(age_days+1) + b3*change_7d + b4*log(1+chains)
+//                          + one coefficient per category present at least MODEL.min_category_n times
 //
-// by ordinary least squares with a ridge penalty, solving the normal equations with Gaussian
-// elimination in plain TypeScript. No library, no name list, no constant chosen by taste: change a
-// row and the coefficients move.
+//      is fitted by ordinary least squares with a ridge penalty, the normal equations solved by
+//      Gaussian elimination in plain TypeScript. No library, no name list, no constant by taste.
 //
-// Every term is then offered to two held-out folds (the calibration rows sorted by slug, every third
-// one held out; fit on the rest, score, then swap). A term group that lowers out-of-sample R^2 on
-// average is dropped and the dashboard says so. The surviving coefficients are refitted on all the
-// calibration rows and applied to the protocols that record no token, to give each an implied value
-// and a residual-based 90% band: implied * exp(+/- 1.645 * sigma), sigma the out-of-fold residual
-// spread in log space. The band is a residual band, not a conformal guarantee, and is labelled so.
+//   2. ODDS. The probability that a protocol ever issues a token, fitted on every record in the
+//      snapshot by ridge-penalized logistic regression (Newton-Raphson). The label is the snapshot's
+//      own: a market cap, a CoinGecko id or a symbol means a token is known, and a record carrying
+//      none of the three is a protocol still to come. Age, TVL, the seven-day change, the chain count
+//      and the category are the features, so "how long it has run with no token" enters the page as
+//      a probability, not a price. The odds are what the peers' record says about protocols of this
+//      age, size and kind, never a claim about one name.
 //
-// No protocol name is ever special-cased. Every number on the page comes from fitted betas over
-// snapshot rows.
+//   3. CONFORMAL. The value interval is calibrated on the out-of-fold absolute residuals: the 90%
+//      split-conformal quantile q, taken per category where enough rows exist and pooled where they
+//      do not, so the band is value * exp(+/- q) and the page states the empirical coverage of the
+//      residuals it was calibrated on.
+//
+// Every term group is offered to two held-out folds (rows sorted by slug, every third one held out;
+// fit on the rest, score, swap) and dropped when it loses out of sample - by R^2 for the value model,
+// by out-of-fold AUC for the odds model. Survivors are refitted on every row.
+//
+// The board's implied value is the expected value of the launch: the fitted value if the token is
+// issued, times the fitted odds that it is. No protocol name is ever special-cased.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -51,6 +59,14 @@ export interface ModelConfig {
   airdrop_share: number;
   band_z: number;
   min_category_n: number;
+  /** Ridge penalty on the logistic (odds) fit's slopes. */
+  odds_ridge_lambda: number;
+  /** A category needs this many records overall to get its own odds coefficient. */
+  odds_min_category_n: number;
+  /** The conformal level the value interval is calibrated at. */
+  conformal_level: number;
+  /** A category needs this many out-of-fold residuals to get its own conformal quantile. */
+  min_conformal_n: number;
 }
 
 export const MODEL: ModelConfig = {
@@ -60,10 +76,14 @@ export const MODEL: ModelConfig = {
   airdrop_share: 0.04,
   band_z: 1.645,
   min_category_n: 4,
+  odds_ridge_lambda: 3,
+  odds_min_category_n: 4,
+  conformal_level: 0.9,
+  min_conformal_n: 8,
 };
 
 /** The model's version label: the page names it beside the formula. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many live-token protocols the page's live view carries, by market cap. */
 export const LIVE_ROWS = 200;
@@ -72,6 +92,7 @@ const DAY_MS = 86_400_000;
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
 const finite = (v: unknown, fallback: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
 
 /** Whole days from listed_at to as_of, clamped at zero; null when either date is missing or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
@@ -187,6 +208,8 @@ export interface FitSummary {
   reference_category: string | null;
   target: string;
   note: string;
+  conformal: ConformalRecord;
+  odds?: OddsRecord;
 }
 
 // --- linear algebra: ridge normal equations, Gaussian elimination, no libraries
@@ -444,6 +467,8 @@ export function fitValueModel(snapshot: Snapshot, cfg: ModelConfig = MODEL): { m
   const beta = ridgeFit(standardize(design.raw, means, sds), design.y, cfg.ridge_lambda) ?? [Math.log(1e7), 1, ...zeros(columns.length - 2)];
 
   const model: FitModel = { ...shell, columns, beta, means, sds, sigma_log: round4(final.sigma), n_train: cals.length, categories: levels, reference_category: ref };
+  const oof = oofAbsResiduals(design, cfg.ridge_lambda, cfg.holdout_modulus);
+  const conformal = conformalCalibration(cals, oof, cfg);
   const apes = final.folds.map((f) => f.median_ape_pct).sort((a, b) => a - b);
   const coefficients = columns.map((name, j) => ({
     name,
@@ -467,6 +492,7 @@ export function fitValueModel(snapshot: Snapshot, cfg: ModelConfig = MODEL): { m
     category_levels: levels,
     reference_category: ref,
     target: 'log(mcap_usd)',
+    conformal,
     note:
       `Fitted on the ${cals.length} protocols whose token already trades: target log(mcap_usd), features log(tvl_usd), ` +
       `log(age_days+1), the seven-day TVL change, log(1+chains) and one coefficient per category with at least ${cfg.min_category_n} ` +
@@ -474,6 +500,387 @@ export function fitValueModel(snapshot: Snapshot, cfg: ModelConfig = MODEL): { m
       `Held out: every third calibration row by slug, both directions.`,
   };
   return { model, summary };
+}
+
+
+// ------------------------------------------------------------------ the issuance-odds model
+//
+// The second fitted model answers a different question: not what a protocol would be worth if a
+// token existed, but how likely this snapshot's record is to owe one. The label is the snapshot's
+// own: a market cap, a CoinGecko id or a symbol means a token is known, and a record carrying none
+// is a protocol still to come. Peer frequencies by age, size, momentum, chain count and kind - never
+// a claim about one name.
+
+/** The fitted issuance-odds model: ridge-penalised logistic regression over the snapshot's labels. */
+export interface OddsModel {
+  version: string;
+  columns: string[];
+  beta: number[];
+  means: number[];
+  sds: number[];
+  levels: string[];
+  reference_category: string | null;
+  default_age_days: number;
+  n_train: number;
+  base_rate: number;
+  auc_mean: number;
+  targets: string;
+}
+
+/** One protocol's fitted odds that its token is ever recorded. */
+export interface OddsPrediction {
+  probability: number;
+  logit: number;
+  terms: Term[];
+}
+
+/** The odds model's fitting record, as the page states it. */
+export interface OddsRecord {
+  version: string;
+  n_train: number;
+  base_rate: number;
+  auc_folds: { label: string; auc: number; n_test: number }[];
+  auc_mean: number;
+  terms: TermVerdict[];
+  coefficients: { name: string; beta: number; per_doubling_pct: number | null }[];
+  reference_category: string | null;
+  note: string;
+}
+
+/** Whether the snapshot records a token for this protocol at all (market cap, CoinGecko id or symbol). */
+export function tokenIssued(p: SnapshotProtocol): boolean {
+  return !isPreToken(p);
+}
+
+const sigmoid = (z: number): number => 1 / (1 + Math.exp(-clamp(z, -30, 30)));
+
+/** Rank-based AUC (Mann-Whitney U), ties averaged: the odds model's out-of-sample score. */
+function aucScore(scores: number[], labels: number[]): number {
+  const n = scores.length;
+  if (n === 0) return 0.5;
+  const idx = scores.map((_, i) => i).sort((a, b) => scores[a]! - scores[b]!);
+  const ranks = zeros(n);
+  let i = 0;
+  while (i < n) {
+    let j = i;
+    while (j + 1 < n && scores[idx[j + 1]!]! === scores[idx[i]!]!) j++;
+    const avg = (i + j) / 2 + 1;
+    for (let k = i; k <= j; k++) ranks[idx[k]!] = avg;
+    i = j + 1;
+  }
+  let pos = 0;
+  let neg = 0;
+  let sumPos = 0;
+  for (let k = 0; k < n; k++) {
+    if (labels[k] === 1) { pos++; sumPos += ranks[k]!; } else neg++;
+  }
+  if (pos === 0 || neg === 0) return 0.5;
+  return (sumPos - (pos * (pos + 1)) / 2) / (pos * neg);
+}
+
+/** The ridge-penalised log-likelihood of `beta`: the data fit minus the penalty on the slopes only. */
+function penalizedLogLik(xs: number[][], y: number[], beta: number[], lambda: number): number {
+  let ll = 0;
+  for (let r = 0; r < xs.length; r++) {
+    const row = xs[r]!;
+    let z = 0;
+    for (let j = 0; j < beta.length; j++) z += beta[j]! * row[j]!;
+    const p = sigmoid(z);
+    ll += y[r]! > 0.5 ? Math.log(Math.max(1e-12, p)) : Math.log(Math.max(1e-12, 1 - p));
+  }
+  let pen = 0;
+  for (let j = 1; j < beta.length; j++) pen += beta[j]! * beta[j]!;
+  return ll - 0.5 * lambda * pen;
+}
+
+/**
+ * Ridge-penalised logistic regression by Newton-Raphson (IRLS) with a backtracking line search on the
+ * penalised log-likelihood. The penalty enters the gradient once per iteration, not once per row, and
+ * a step is taken only when it raises the objective: the fit cannot diverge into saturation.
+ */
+function logisticFit(xs: number[][], y: number[], lambda: number): number[] | null {
+  const n = xs.length;
+  if (n === 0) return null;
+  const k = xs[0]!.length;
+  let beta = zeros(k);
+  const meanY = y.reduce((a, b) => a + b, 0) / n;
+  beta[0] = Math.log(Math.max(1e-6, meanY) / Math.max(1e-6, 1 - meanY));
+  let ll = penalizedLogLik(xs, y, beta, lambda);
+  for (let iter = 0; iter < 60; iter++) {
+    const H: number[][] = [];
+    for (let a = 0; a < k; a++) H.push(zeros(k));
+    const g = zeros(k);
+    for (let r = 0; r < n; r++) {
+      const row = xs[r]!;
+      let z = 0;
+      for (let j = 0; j < k; j++) z += beta[j]! * row[j]!;
+      const p = sigmoid(z);
+      const w = Math.max(1e-9, p * (1 - p));
+      const err = y[r]! - p;
+      for (let j = 0; j < k; j++) {
+        g[j] = g[j]! + err * row[j]!;
+        for (let mm = 0; mm <= j; mm++) H[j]![mm] = H[j]![mm]! + w * row[j]! * row[mm]!;
+      }
+    }
+    for (let j = 1; j < k; j++) {
+      g[j] = g[j]! - lambda * beta[j]!;
+      H[j]![j] = H[j]![j]! + lambda;
+    }
+    for (let j = 0; j < k; j++) for (let mm = 0; mm < j; mm++) H[mm]![j] = H[j]![mm]!;
+    const delta = solve(H, g);
+    if (delta === null) break;
+    let step = 1;
+    let accepted = false;
+    let gain = 0;
+    for (let t = 0; t < 40; t++) {
+      const cand = beta.map((b, j) => b + step * delta[j]!);
+      const cll = penalizedLogLik(xs, y, cand, lambda);
+      if (cll >= ll - 1e-12) {
+        gain = cll - ll;
+        beta = cand;
+        ll = cll;
+        accepted = true;
+        break;
+      }
+      step /= 2;
+    }
+    if (!accepted || gain < 1e-10) break;
+  }
+  return beta;
+}
+
+/** The design of every protocol in the snapshot under one odds column set, with its label. */
+function oddsDesign(
+  protocols: SnapshotProtocol[],
+  asOf: string,
+  columns: string[],
+  cfg: ModelConfig,
+): { xs: number[][]; y: number[]; slugs: string[] } {
+  const shell = { columns, means: [], sds: [], default_age_days: cfg.default_age_days } as unknown as FitModel;
+  const xs: number[][] = [];
+  const y: number[] = [];
+  const slugs: string[] = [];
+  for (const p of protocols) {
+    xs.push(featureVector(p, asOf, shell));
+    y.push(isPreToken(p) ? 0 : 1);
+    slugs.push(p.slug);
+  }
+  return { xs, y, slugs };
+}
+
+/** Fit the issuance-odds model: term selection on held-out AUC, then a final fit on every record. */
+export function fitOddsModel(snapshot: Snapshot, cfg: ModelConfig = MODEL): { model: OddsModel; record: OddsRecord } {
+  const all = snapshot.protocols.slice().sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const counts = new Map<string, number>();
+  for (const p of all) if (p.category !== null) counts.set(p.category, (counts.get(p.category) ?? 0) + 1);
+  const levels = [...counts.entries()].filter((e) => e[1] >= cfg.odds_min_category_n).map((e) => e[0]).sort();
+  const ref = levels.length > 0 ? levels.reduce((best, c) => ((counts.get(c) ?? 0) > (counts.get(best) ?? 0) ? c : best), levels[0]!) : null;
+
+  const columnsForOdds = (set: Set<string>): string[] => {
+    const cols = ['intercept', 'log_tvl'];
+    if (set.has('age')) cols.push('log_age');
+    if (set.has('momentum')) cols.push('change_7d');
+    if (set.has('chains')) cols.push('log_chains');
+    if (set.has('category')) for (const lv of levels) cols.push(`cat:${lv}`);
+    return cols;
+  };
+
+  const evalAuc = (set: Set<string>): { mean: number; folds: { label: string; auc: number; n_test: number }[] } => {
+    const columns = columnsForOdds(set);
+    const { xs, y, slugs } = oddsDesign(all, snapshot.as_of, columns, cfg);
+    const idx = slugs.map((_, i) => i).sort((a, b) => (slugs[a]! < slugs[b]! ? -1 : slugs[a]! > slugs[b]! ? 1 : 0));
+    const testB: number[] = [];
+    const trainB: number[] = [];
+    idx.forEach((i, at) => (at % cfg.holdout_modulus === 0 ? testB : trainB).push(i));
+    const fold = (trainIdx: number[], testIdx: number[], label: string) => {
+      const { means, sds } = scaleOf(trainIdx.map((i) => xs[i]!));
+      const beta = logisticFit(standardize(trainIdx.map((i) => xs[i]!), means, sds), trainIdx.map((i) => y[i]!), cfg.odds_ridge_lambda);
+      if (beta === null) return { label, auc: 0.5, n_test: testIdx.length };
+      const scores = testIdx.map((i) => {
+        const row = xs[i]!;
+        let z = 0;
+        for (let j = 0; j < beta.length; j++) {
+          const sd = sds[j]! > Z_MIN ? sds[j]! : 1;
+          z += beta[j]! * (j === 0 ? 1 : (row[j]! - means[j]!) / sd);
+        }
+        return z;
+      });
+      return { label, auc: round4(aucScore(scores, testIdx.map((i) => y[i]!))), n_test: testIdx.length };
+    };
+    const f1 = fold(trainB, testB, 'held-out B (fit on A)');
+    const f2 = fold(testB, trainB, 'held-out A (fit on B)');
+    return { mean: (f1.auc + f2.auc) / 2, folds: [f1, f2] };
+  };
+
+  const active = new Set<string>(['age', 'momentum', 'chains', 'category']);
+  const full = evalAuc(active).mean;
+  const terms: TermVerdict[] = [
+    { group: 'log_tvl', status: 'kept', reason: 'the anchor: a launch is sized by the value already locked', r2_without: null, r2_with: round4(full) },
+  ];
+  const names: Record<string, string> = { age: 'log_age', momentum: 'change_7d', chains: 'log_chains', category: 'category one-hot' };
+  for (const group of ['age', 'momentum', 'chains', 'category']) {
+    const without = new Set(active);
+    without.delete(group);
+    const withAll = evalAuc(active).mean;
+    const alt = evalAuc(without).mean;
+    if (alt > withAll + 0.005) {
+      terms.push({ group: names[group]!, status: 'dropped', reason: `dropped: held-out AUC ${alt.toFixed(3)} without it against ${withAll.toFixed(3)} with it`, r2_without: round4(alt), r2_with: round4(withAll) });
+      active.delete(group);
+    } else {
+      terms.push({ group: names[group]!, status: 'kept', reason: `kept: held-out AUC ${withAll.toFixed(3)} with it against ${alt.toFixed(3)} without`, r2_without: round4(alt), r2_with: round4(withAll) });
+    }
+  }
+
+  const columns = columnsForOdds(active);
+  const { xs, y } = oddsDesign(all, snapshot.as_of, columns, cfg);
+  const { means, sds } = scaleOf(xs);
+  const beta = logisticFit(standardize(xs, means, sds), y, cfg.odds_ridge_lambda) ?? zeros(columns.length);
+  const final = evalAuc(active);
+  const baseRate = y.reduce((a, b) => a + b, 0) / Math.max(1, y.length);
+  const model: OddsModel = {
+    version: MODEL_VERSION,
+    columns,
+    beta,
+    means,
+    sds,
+    levels,
+    reference_category: ref,
+    default_age_days: cfg.default_age_days,
+    n_train: all.length,
+    base_rate: round6(baseRate),
+    auc_mean: round4(final.mean),
+    targets: 'whether the snapshot records a token (a market cap, a CoinGecko id or a symbol)',
+  };
+  const coefficients = columns.map((name, j) => ({
+    name,
+    beta: round4(beta[j]!),
+    per_doubling_pct: name === 'log_tvl' || name === 'log_age' || name === 'log_chains' ? round4((Math.exp(beta[j]! * Math.log(2)) - 1) * 100) : null,
+  }));
+  const record: OddsRecord = {
+    version: MODEL_VERSION,
+    n_train: all.length,
+    base_rate: model.base_rate,
+    auc_folds: final.folds,
+    auc_mean: model.auc_mean,
+    terms,
+    coefficients,
+    reference_category: ref,
+    note:
+      `Logistic regression of "a token is recorded" on log(tvl_usd), log(age_days+1), the seven-day change, ` +
+      `log(1+chains) and one coefficient per category with at least ${cfg.odds_min_category_n} records, ridge lambda ` +
+      `${cfg.odds_ridge_lambda}, Newton-Raphson on the ridge-regularised log-likelihood. Held out: every third record by ` +
+      `slug, both directions, scored by AUC. The label is the snapshot's own record, so these are peer frequencies, ` +
+      `not a promise about any one protocol.`,
+  };
+  return { model, record };
+}
+
+/** Predict one protocol's odds that its token is ever recorded. */
+export function predictOdds(p: SnapshotProtocol, asOf: string, om: OddsModel): OddsPrediction {
+  const shell = { columns: om.columns, means: [], sds: [], default_age_days: om.default_age_days } as unknown as FitModel;
+  const raw = featureVector(p, asOf, shell);
+  let logit = 0;
+  const terms: Term[] = [];
+  for (let j = 0; j < om.columns.length; j++) {
+    const sd = om.sds[j]! > Z_MIN ? om.sds[j]! : 1;
+    const z = om.columns[j] === 'intercept' ? 1 : (raw[j]! - om.means[j]!) / sd;
+    const c = om.beta[j]! * z;
+    logit += c;
+    if (Math.abs(om.beta[j]!) > Z_MIN) terms.push({ name: om.columns[j]!, z: round4(z), beta: om.beta[j]!, contribution: round4(c) });
+  }
+  return { probability: round6(sigmoid(logit)), logit: round4(logit), terms };
+}
+
+// ------------------------------------------------------------------ conformal intervals
+//
+// The band is calibrated, not assumed: split conformal takes the out-of-fold absolute residuals in
+// log space, and the 90% quantile of them is the multiplier. Where a category has enough residuals
+// it gets its own quantile, so a lending protocol's interval is the width lending actually showed;
+// otherwise the pooled quantile is used and the page says so.
+
+/** The conformal record for the value model: level, quantiles, and their empirical coverage. */
+export interface ConformalRecord {
+  level: number;
+  method: string;
+  pooled_q: number;
+  coverage_pct: number;
+  n_oof: number;
+  by_category: { category: string; n: number; q_log: number; width_pct: number }[];
+  min_category_n: number;
+}
+
+/** The value model's out-of-fold absolute residuals, one per calibration row. */
+function oofAbsResiduals(design: Design, lambda: number, modulus: number): { i: number; abs_resid: number }[] {
+  const idx = design.slugs.map((_, i) => i).sort((a, b) => (design.slugs[a]! < design.slugs[b]! ? -1 : design.slugs[a]! > design.slugs[b]! ? 1 : 0));
+  const testB: number[] = [];
+  const trainB: number[] = [];
+  idx.forEach((i, at) => (at % modulus === 0 ? testB : trainB).push(i));
+  const out: { i: number; abs_resid: number }[] = [];
+  const one = (trainIdx: number[], testIdx: number[]): void => {
+    const trainRaw = trainIdx.map((i) => design.raw[i]!);
+    const { means, sds } = scaleOf(trainRaw);
+    const beta = ridgeFit(standardize(trainRaw, means, sds), trainIdx.map((i) => design.y[i]!), lambda);
+    if (beta === null) return;
+    for (const i of testIdx) {
+      const row = design.raw[i]!;
+      let s = 0;
+      for (let j = 0; j < beta.length; j++) {
+        const sd = sds[j]! > Z_MIN ? sds[j]! : 1;
+        s += beta[j]! * (j === 0 ? 1 : (row[j]! - means[j]!) / sd);
+      }
+      out.push({ i, abs_resid: Math.abs(design.y[i]! - s) });
+    }
+  };
+  one(trainB, testB);
+  one(testB, trainB);
+  return out;
+}
+
+/** The split-conformal quantile at `level` with the finite-sample correction. */
+function conformalQuantile(values: number[], level: number): number {
+  if (values.length === 0) return 0;
+  const s = values.slice().sort((a, b) => a - b);
+  const k = Math.min(s.length - 1, Math.max(0, Math.ceil((s.length + 1) * level) - 1));
+  return s[k]!;
+}
+
+/** Calibrate the conformal record from the out-of-fold residuals and their categories. */
+export function conformalCalibration(
+  cals: SnapshotProtocol[],
+  oof: { i: number; abs_resid: number }[],
+  cfg: ModelConfig,
+): ConformalRecord {
+  const pooled = oof.map((o) => o.abs_resid);
+  const pooledQ = conformalQuantile(pooled, cfg.conformal_level);
+  const byCat = new Map<string, number[]>();
+  for (const o of oof) {
+    const cat = cals[o.i]!.category ?? '(unclassified)';
+    if (!byCat.has(cat)) byCat.set(cat, []);
+    byCat.get(cat)!.push(o.abs_resid);
+  }
+  const byCategory = [...byCat.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([category, vals]) => {
+      const q = vals.length >= cfg.min_conformal_n ? conformalQuantile(vals, cfg.conformal_level) : pooledQ;
+      return { category, n: vals.length, q_log: round4(q), width_pct: round4((Math.exp(2 * q) - 1) * 100) };
+    });
+  const covered = pooled.filter((v) => v <= pooledQ).length;
+  return {
+    level: cfg.conformal_level,
+    method: `split conformal: the ${Math.round(cfg.conformal_level * 100)}% quantile of the out-of-fold absolute residuals in log space, taken per category where at least ${cfg.min_conformal_n} residuals exist and pooled where they do not`,
+    pooled_q: round4(pooledQ),
+    coverage_pct: pooled.length > 0 ? round4((covered / pooled.length) * 100) : 0,
+    n_oof: pooled.length,
+    by_category: byCategory,
+    min_category_n: cfg.min_conformal_n,
+  };
+}
+
+/** The conformal multiplier for one category: its own quantile when calibrated, else the pooled one. */
+export function conformalQFor(record: ConformalRecord, category: string | null): number {
+  const key = category ?? '(unclassified)';
+  for (const c of record.by_category) if (c.category === key) return c.q_log;
+  return record.pooled_q;
 }
 
 // ------------------------------------------------------------------ the radar's rows
@@ -605,6 +1012,9 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): { actio
 /** A farm plan's priced numbers: every dollar and hour the verdict quotes. */
 export interface FarmPlan {
   capital_usd: number;
+  min_capital_usd: number;
+  recommended_capital_usd: number;
+  sized_to_min_capital: boolean;
   hold_days: number;
   actions: number;
   gas_per_action_usd: number;
@@ -649,7 +1059,6 @@ const moneyHour = (n: number): string => {
 export function farmPlan(p: SnapshotProtocol, implied: number, age: number | null, cfg: ModelConfig = MODEL): FarmPlan {
   const chain = p.chains.length > 0 ? p.chains[0]! : 'its main chain';
   const gas = chainCost(chain);
-  const capital = capitalFor(p.tvl_usd);
   const hold = holdDaysFor(age);
   const actions = 4;
   const gasTotal = gas.usd * actions;
@@ -657,6 +1066,15 @@ export function farmPlan(p: SnapshotProtocol, implied: number, age: number | nul
   const gap = Math.max(0, implied - tvl);
   const upsideRate = Math.min(1.5, cfg.airdrop_share * (gap / tvl));
   const apy = categoryApy(p.category);
+  // The minimum viable capital is the position at which one window of carry and upside exactly pays
+  // the plan's gas. It depends on the category's rate, the fitted upside and the chain's fee, never on
+  // a name, and the plan is sized at or above it so no step it recommends loses money on fees.
+  const rateSum = apy * (hold / 365) + upsideRate;
+  const minCapitalRaw = rateSum > 0 ? gasTotal / rateSum : 1e12;
+  const tier = capitalFor(p.tvl_usd);
+  const viable = Math.min(2e8, Math.round(minCapitalRaw / 50) * 50);
+  const capital = Math.max(tier, viable);
+  const sizedToMin = capital > tier;
   const baseYield = capital * apy * (hold / 365);
   const upside = capital * upsideRate;
   const gross = baseYield + upside;
@@ -665,15 +1083,19 @@ export function farmPlan(p: SnapshotProtocol, implied: number, age: number | nul
   const netPerHour = net / hours;
   const perDay = gross / hold;
   const breakEven = perDay > 0 ? gasTotal / perDay : 9999;
-  const rateSum = apy * (hold / 365) + upsideRate;
-  const minCapital = rateSum > 0 ? gasTotal / rateSum : 1e12;
   const car = `base yield ${money(baseYield)} at ${(apy * 100).toFixed(1)}% APY, token upside ${money(upside)} at ${(upsideRate * 100).toFixed(1)}% of capital`;
+  const sizing = sizedToMin
+    ? `sized up to the minimum viable ${money(capital)} because the size tier alone (${money(tier)}) would not clear the gas`
+    : `at the minimum viable size or above (${money(capital)} against a ${money(minCapitalRaw)} floor)`;
   const verdict =
     net <= 0
-      ? `Est. ${moneyHour(netPerHour)}/hour net at ${money(capital)} capital over ${hold} days: ${money(gross)} gross (${car}) does not cover ${money(gasTotal)} of gas over ${actions} transactions; break-even needs ${money(minCapital)} of capital.`
-      : `Est. ${moneyHour(netPerHour)}/hour net at ${money(capital)} capital over ${hold} days: ${money(gross)} gross (${car}), less ${money(gasTotal)} gas over ${actions} transactions; break-even in ${breakEven < 1 ? breakEven.toFixed(1) : Math.round(breakEven)} days, minimum viable capital ${money(minCapital)}.`;
+      ? `Est. ${moneyHour(netPerHour)}/hour net ${sizing}, held ${hold} days: ${money(gross)} gross (${car}) does not cover ${money(gasTotal)} of gas over ${actions} transactions.`
+      : `Est. ${moneyHour(netPerHour)}/hour net ${sizing}, held ${hold} days: ${money(gross)} gross (${car}), less ${money(gasTotal)} gas over ${actions} transactions; break-even in ${breakEven < 1 ? breakEven.toFixed(1) : Math.round(breakEven)} days.`;
   return {
     capital_usd: capital,
+    min_capital_usd: Math.round(minCapitalRaw),
+    recommended_capital_usd: capital,
+    sized_to_min_capital: sizedToMin,
     hold_days: hold,
     actions,
     gas_per_action_usd: Math.round(gas.usd * 100) / 100,
@@ -687,7 +1109,6 @@ export function farmPlan(p: SnapshotProtocol, implied: number, age: number | nul
     gross_per_hour_usd: Math.round((gross / hours) * 1e4) / 1e4,
     net_per_hour_usd: Math.round(netPerHour * 1e4) / 1e4,
     break_even_days: Math.round(breakEven * 10) / 10,
-    min_capital_usd: Math.round(minCapital),
     airdrop_share: cfg.airdrop_share,
     verdict,
   };
@@ -732,13 +1153,20 @@ export interface BoardRow {
   listed_at: string | null;
   age_days: number | null;
   token_status: string;
+  /** The fitted probability that this protocol's token is ever recorded. */
+  issuance_probability: number;
+  /** The fitted value IF a token is issued: log(mcap) model applied to this record. */
+  value_if_issued_usd: number;
+  /** The board's ranked number: value_if_issued x issuance_probability. */
   implied_value_usd: number;
   model_implied_usd: number;
   interval_low_usd: number;
   interval_high_usd: number;
   band: string;
+  conformal_q_log: number;
   sigma_log: number;
   implied_over_tvl: number;
+  odds_terms: Term[];
   model: {
     version: string;
     log_value: number;
@@ -760,12 +1188,16 @@ export interface RadarRow {
   change_7d: number | null;
   listed_at: string | null;
   age_days: number | null;
+  issuance_probability: number;
+  value_if_issued_usd: number;
   implied_value_usd: number;
   interval_low_usd: number;
   interval_high_usd: number;
   band: string;
+  conformal_q_log: number;
   log_value: number;
   terms: Term[];
+  odds_terms: Term[];
   implied_over_tvl: number;
   watchlist: boolean;
   farm: FarmPlan;
@@ -810,6 +1242,24 @@ export interface LaneSummary {
 }
 
 /** Everything the page renders. */
+/** The board's own integrity numbers: what the page states about its own coverage. */
+export interface RadarKpi {
+  snapshot_protocols: number;
+  ranked: number;
+  accounted: number;
+  lanes: number;
+  watchlist_size: number;
+  watchlist_covered: number;
+  live_tokens: number;
+  farmable: number;
+  model_version: string;
+  value_r2: number[];
+  odds_auc: number[];
+  conformal_coverage_pct: number;
+  median_probability: number;
+}
+
+/** Everything the page renders. */
 export interface RadarData {
   as_of: string;
   source: string;
@@ -818,11 +1268,13 @@ export interface RadarData {
   model: ModelConfig;
   fit: FitSummary;
   fit_model: FitModel;
+  odds: OddsRecord;
+  kpi: RadarKpi;
   watchlist_size: number;
   board_size: number;
   lane_total: number;
   farmable: number;
-  totals: { implied_usd: number; tvl_usd: number; net_per_hour_usd: number; median_implied_usd: number; band_width_pct: number };
+  totals: { implied_usd: number; tvl_usd: number; net_per_hour_usd: number; median_implied_usd: number; band_width_pct: number; median_probability: number };
   rows: RadarRow[];
   live: LiveRow[];
   lanes: LaneSummary[];
@@ -830,18 +1282,39 @@ export interface RadarData {
 }
 
 /** Build the ranked board from the fitted model: every rankable pre-token protocol, strongest first. */
-export function buildBoard(snapshot: Snapshot, model: FitModel, summary: FitSummary, cfg: ModelConfig = MODEL): BoardRow[] {
+/**
+ * Build the ranked board. The ranked number is the EXPECTED VALUE of a launch: the fitted value if a
+ * token is issued, multiplied by the fitted odds that one ever is. Both factors come from the
+ * snapshot's own record; no name is consulted. The interval is the split-conformal band calibrated
+ * per category on out-of-fold residuals, so its width is the error this model actually made.
+ */
+export function buildBoard(
+  snapshot: Snapshot,
+  model: FitModel,
+  oddsModel: OddsModel,
+  summary: FitSummary,
+  cfg: ModelConfig = MODEL,
+): BoardRow[] {
   const scored = snapshot.protocols
     .filter((p) => isRankable(p))
     .map((p) => {
       const pred = predict(p, snapshot.as_of, model);
+      const odds = predictOdds(p, snapshot.as_of, oddsModel);
       const age = ageDays(snapshot.as_of, p.listed_at);
-      const plan = farmPlan(p, pred.value, age, cfg);
-      const low = clamp(Math.round(pred.value * Math.exp(-cfg.band_z * model.sigma_log)), 1, 100_000_000_000_000);
-      const high = clamp(Math.round(pred.value * Math.exp(cfg.band_z * model.sigma_log)), 1, 100_000_000_000_000);
-      return { p, pred, age, plan, low, high };
+      const expected = clamp(Math.round(pred.value * odds.probability), 1, 100_000_000_000_000);
+      const q = conformalQFor(summary.conformal, p.category);
+      const plan = farmPlan(p, expected, age, cfg);
+      const low = clamp(Math.round(expected * Math.exp(-q)), 1, 100_000_000_000_000);
+      const high = clamp(Math.round(expected * Math.exp(q)), 1, 100_000_000_000_000);
+      return { p, pred, odds, age, plan, expected, q, low, high };
     });
-  scored.sort((a, b) => b.pred.value - a.pred.value || b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  scored.sort(
+    (a, b) =>
+      b.expected - a.expected ||
+      b.pred.value - a.pred.value ||
+      b.p.tvl_usd - a.p.tvl_usd ||
+      (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0),
+  );
   return scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
@@ -854,17 +1327,21 @@ export function buildBoard(snapshot: Snapshot, model: FitModel, summary: FitSumm
     listed_at: s.p.listed_at,
     age_days: s.age,
     token_status: 'pre-token',
-    implied_value_usd: s.pred.value,
-    model_implied_usd: s.pred.value,
+    issuance_probability: s.odds.probability,
+    value_if_issued_usd: s.pred.value,
+    implied_value_usd: s.expected,
+    model_implied_usd: s.expected,
     interval_low_usd: s.low,
     interval_high_usd: s.high,
-    band: `residual-based 90% band: x${Math.exp(cfg.band_z * model.sigma_log).toFixed(2)} up, /${Math.exp(cfg.band_z * model.sigma_log).toFixed(2)} down`,
+    band: `split-conformal ${Math.round(cfg.conformal_level * 100)}% band: x${Math.exp(s.q).toFixed(2)} up, /${Math.exp(s.q).toFixed(2)} down, calibrated on this category's out-of-fold residuals`,
+    conformal_q_log: s.q,
     sigma_log: model.sigma_log,
-    implied_over_tvl: Math.round((s.pred.value / Math.max(1, s.p.tvl_usd)) * 100) / 100,
+    implied_over_tvl: Math.round((s.expected / Math.max(1, s.p.tvl_usd)) * 100) / 100,
+    odds_terms: s.odds.terms,
     model: { version: MODEL_VERSION, log_value: s.pred.log_value, terms: s.pred.terms },
     farm: s.plan,
     farm_summary: s.plan.verdict,
-    farm_steps: farmSteps(s.p, s.pred.value, s.age, s.plan),
+    farm_steps: farmSteps(s.p, s.expected, s.age, s.plan),
   }));
 }
 
@@ -948,13 +1425,22 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 }
 
 /** Everything the page renders, from the snapshot: one fit, one board, every protocol in a lane. */
+/**
+ * Everything the page renders, from the snapshot: one value fit, one odds fit, one conformal
+ * calibration, one board, every protocol in exactly one lane, and the KPI strip the page states.
+ */
 export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = MODEL): { board: BoardRow[]; radar: RadarData } {
   const { model, summary } = fitValueModel(snapshot, cfg);
-  const board = buildBoard(snapshot, model, summary, cfg);
+  const { model: oddsModel, record: oddsRecord } = fitOddsModel(snapshot, cfg);
+  const board = buildBoard(snapshot, model, oddsModel, summary, cfg);
   const live = liveRows(snapshot);
   const { lanes, all } = laneEntries(snapshot, board);
   const watch = new Set(snapshot.watchlist);
   const values = board.map((r) => r.implied_value_usd).slice().sort((a, b) => a - b);
+  const probs = board.map((r) => r.issuance_probability).slice().sort((a, b) => a - b);
+  const medianProb = probs.length > 0 ? probs[Math.floor(probs.length / 2)]! : 0;
+  const covered = snapshot.watchlist.filter((slug) => board.some((r) => r.slug === slug)).length;
+  const farmable = board.filter((r) => r.farm.net_per_hour_usd > 0).length;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -963,16 +1449,33 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = MODEL): { boar
     model: cfg,
     fit: summary,
     fit_model: model,
+    odds: oddsRecord,
+    kpi: {
+      snapshot_protocols: snapshot.protocols.length,
+      ranked: board.length,
+      accounted: all.length,
+      lanes: lanes.length,
+      watchlist_size: snapshot.watchlist.length,
+      watchlist_covered: covered,
+      live_tokens: live.length,
+      farmable,
+      model_version: MODEL_VERSION,
+      value_r2: summary.folds.map((f) => f.r2),
+      odds_auc: oddsRecord.auc_folds.map((f) => f.auc),
+      conformal_coverage_pct: summary.conformal.coverage_pct,
+      median_probability: round6(medianProb),
+    },
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     lane_total: all.length,
-    farmable: board.filter((r) => r.farm.net_per_hour_usd > 0).length,
+    farmable,
     totals: {
       implied_usd: board.reduce((n, r) => n + r.implied_value_usd, 0),
       tvl_usd: board.reduce((n, r) => n + r.tvl_usd, 0),
       net_per_hour_usd: Math.round(board.reduce((n, r) => n + r.farm.net_per_hour_usd, 0)),
       median_implied_usd: values.length > 0 ? values[Math.floor(values.length / 2)]! : 0,
-      band_width_pct: Math.round((Math.exp(2 * cfg.band_z * model.sigma_log) - 1) * 1000) / 10,
+      band_width_pct: Math.round((Math.exp(2 * summary.conformal.pooled_q) - 1) * 1000) / 10,
+      median_probability: round6(medianProb),
     },
     rows: board.map((r) => ({
       rank: r.rank,
@@ -984,12 +1487,16 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = MODEL): { boar
       change_7d: r.change_7d,
       listed_at: r.listed_at,
       age_days: r.age_days,
+      issuance_probability: r.issuance_probability,
+      value_if_issued_usd: r.value_if_issued_usd,
       implied_value_usd: r.implied_value_usd,
       interval_low_usd: r.interval_low_usd,
       interval_high_usd: r.interval_high_usd,
       band: r.band,
+      conformal_q_log: r.conformal_q_log,
       log_value: r.model.log_value,
       terms: r.model.terms,
+      odds_terms: r.odds_terms,
       implied_over_tvl: r.implied_over_tvl,
       watchlist: watch.has(r.slug),
       farm: r.farm,

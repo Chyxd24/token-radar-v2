@@ -135,7 +135,9 @@ const dollars = (n: number): string => `$${Math.round(n).toLocaleString('en-US')
 const f = radar.fit;
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols in the snapshot, ${snapshot.watchlist.length} on the watchlist, ${board.length} ranked, ${radar.lane_total} accounted for in ${radar.lanes.length} lanes\n` +
-    `token radar: fitted on ${f.n_calibration} token-bearing rows; held-out R^2 ${f.folds.map((x) => x.r2.toFixed(3)).join(' / ')}, median APE ${f.median_ape_pct.toFixed(1)}%, sigma ${f.sigma_log}\n` +
+    `token radar: value model fitted on ${f.n_calibration} token-bearing rows; held-out R^2 ${f.folds.map((x) => x.r2.toFixed(3)).join(' / ')}, median APE ${f.median_ape_pct.toFixed(1)}%, sigma ${f.sigma_log}\n` +
+    `token radar: issuance-odds model fitted on ${radar.odds.n_train} records (base rate ${(radar.odds.base_rate * 100).toFixed(1)}%); held-out AUC ${radar.odds.auc_folds.map((x) => x.auc.toFixed(3)).join(' / ')}\n` +
+    `token radar: conformal ${Math.round(f.conformal.level * 100)}% band q=${f.conformal.pooled_q.toFixed(3)} in log space, empirical coverage ${f.conformal.coverage_pct.toFixed(1)}% on ${f.conformal.n_oof} out-of-fold residuals, ${f.conformal.by_category.filter((c) => c.n >= f.conformal.min_category_n).length} categories calibrated on their own residuals\n` +
     `token radar: implied value ${dollars(board[0]!.implied_value_usd)} at rank 1, ${dollars(board[board.length - 1]!.implied_value_usd)} at rank ${board.length}, median ${dollars(radar.totals.median_implied_usd)}\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${dashboardFiles.length} files), screenshots/ (${shots.length} images) and dossier.json to ${outDir}\n`,
 );
