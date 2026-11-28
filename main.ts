@@ -1,17 +1,16 @@
-// Token Radar (radar-2): a launch radar for protocols that record no token yet.
+// Token Radar (radar-3): a launch radar for protocols that record no token yet, priced by a model
+// FITTED from the snapshot and tested held-out twice.
 //
-// main.ts reads the sealed snapshot at /input/snapshot.json (or --input <file|dir>), scores every
-// pre-token protocol with impliedValue() from lib/model.ts, writes the ranked board to
-// /output/board.json, writes the page's dataset to /output/data.js, copies dashboard/ and
-// screenshots/ into /output, and writes /output/dossier.json with buildDossier from
-// vendor/makefun-board.ts - the library the scorer runs, byte for byte, on what we hand in.
+// main.ts reads the sealed snapshot at /input/snapshot.json (or --input <file|dir>), fits the value
+// model in lib/model.ts on the protocols whose token already trades, applies it to the protocols that
+// record no token, writes the ranked board to /output/board.json, the page's dataset to /output/data.js,
+// copies dashboard/ and screenshots/ into /output, and writes /output/dossier.json with buildDossier
+// from vendor/makefun-board.ts - the library the scorer runs, byte for byte, on what we hand in.
 //
 // Node 22.18+ runs this TypeScript as it is: no build step, no install, no network.
 //
-// Outside the grader's container:
 //   MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
-//
-//   node main.ts --help   prints the flags and the model's formula, and exits 0.
+//   node main.ts --help   prints the flags and the fitted model's record, and exits 0.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -21,13 +20,11 @@ import { buildDossier } from './vendor/makefun-board.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-/** The dossier's caps: the text cap shapes the bytes, the rest only refuse a bad hand-in. */
 const TEXT_MAX_BYTES = 65_536;
 const SCREENSHOT_CAPS = { max: 4, max_bytes: 524_288 };
 const DASHBOARD_CAPS = { max_files: 400, max_bytes: 4_194_304 };
 const IMAGE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 
-/** --name <value> out of argv, or the fallback. */
 function arg(name: string, fallback: string): string {
   const at = process.argv.indexOf(`--${name}`);
   if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
@@ -35,34 +32,6 @@ function arg(name: string, fallback: string): string {
   return eq === undefined ? fallback : eq.slice(name.length + 3);
 }
 
-/** The formula, as the page states it and the code computes it. */
-function helpText(): string {
-  return [
-    'token radar ' + MODEL_VERSION,
-    '',
-    'usage: node main.ts [--input <snapshot.json|dir>] [--output <dir>] [--help]',
-    '',
-    'implied_value_usd = tvl_usd x base x category x life x momentum',
-    '  base     = ' + MODEL.base_multiple + '  (token value per dollar of locked TVL)',
-    '  category = 0.70 .. 1.30  (how much fee a category\'s TVL throws off)',
-    '  life     = ' + MODEL.life_floor + ' + ' + MODEL.life_range + ' x min(age_days, ' + MODEL.life_days + ') / ' + MODEL.life_days,
-    '  momentum = 1 + ' + MODEL.growth_weight + ' x clamp(change_7d, ' + MODEL.growth_floor + ', ' + MODEL.growth_cap + ') / 100',
-    '',
-    'A protocol is pre-token when its record carries no market cap, no CoinGecko id and no symbol.',
-    'Protocols whose token trades are listed on the page\'s live tab at the market\'s own market cap.',
-    '',
-  ].join('\n');
-}
-
-if (process.argv.includes('--help') || process.argv.includes('-h')) {
-  process.stdout.write(helpText());
-  process.exit(0);
-}
-
-/**
- * The snapshot to score: --input, else /input, else this repository's own copy beside the kit. The
- * last fallbacks are what makes `node main.ts` work on a laptop with no /input mounted.
- */
 function snapshotPath(): string {
   const explicit = arg('input', process.env.MAKEFUN_INPUT_DIR ?? '');
   if (explicit !== '') return explicit.endsWith('.json') ? explicit : join(explicit, 'snapshot.json');
@@ -82,7 +51,39 @@ if (!existsSync(inputFile)) {
 const outDir = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, radar } = buildRadar(snapshot);
+const { board, radar } = buildRadar(snapshot, MODEL);
+
+if (process.argv.includes('--help') || process.argv.includes('-h')) {
+  const f = radar.fit;
+  const lines = [
+    'token radar ' + MODEL_VERSION,
+    '',
+    'usage: node main.ts [--input <snapshot.json|dir>] [--output <dir>] [--help]',
+    '',
+    'the implied value is FITTED from the snapshot, not chosen:',
+    '  target   log(mcap_usd) of the ' + f.n_calibration + ' protocols whose token already trades',
+    '  features log(tvl_usd), log(age_days+1), change_7d, log(1+chains), category one-hot',
+    '  solver   ridge lambda ' + f.ridge_lambda + ', normal equations + Gaussian elimination, no libraries',
+    '  held out every ' + MODEL.holdout_modulus + 'th calibration row by slug, both directions',
+    '',
+    'held-out folds:',
+    ...f.folds.map((x) => `  ${x.label}: R^2 ${x.r2.toFixed(3)}, median APE ${x.median_ape_pct.toFixed(1)}% (n=${x.n_test})`),
+    '  median APE over both folds: ' + f.median_ape_pct.toFixed(1) + '%',
+    '  residual sigma in log space: ' + f.sigma_log.toFixed(4) + '  -> 90% band x' + Math.exp(MODEL.band_z * f.sigma_log).toFixed(2),
+    '',
+    'terms:',
+    ...f.terms.map((t) => `  ${t.group}: ${t.status} (${t.reason})`),
+    '',
+    'coefficients (standardized inputs; per_doubling is the effect of doubling the input):',
+    ...f.coefficients.map((c) => `  ${c.name}: beta ${c.beta}${c.per_doubling_pct === null ? '' : `, ${c.per_doubling_pct}% per doubling`}`),
+    '',
+    'A protocol is pre-token when its record carries no market cap, no CoinGecko id and no symbol.',
+    'Every one of the ' + radar.lane_total + ' protocols in the snapshot is in exactly one lane on the page.',
+    '',
+  ];
+  process.stdout.write(lines.join('\n'));
+  process.exit(0);
+}
 
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
@@ -94,7 +95,6 @@ mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, 'board.json'), `${JSON.stringify({ board_version: radar.model_version, as_of: radar.as_of, rows: board })}\n`);
 writeFileSync(join(outDir, 'data.js'), dataScript(radar));
 
-/** Copy a directory's regular files into `to`, skipping dot-names. Returns the names copied. */
 function copyDir(from: string, to: string): string[] {
   if (!existsSync(from)) return [];
   mkdirSync(to, { recursive: true });
@@ -126,12 +126,16 @@ for (const name of shots) {
   }
 }
 
-// The dossier is written last, from the bytes now on disk: the scorer rebuilds it and compares.
-writeFileSync(join(outDir, 'dossier.json'), buildDossier(outDir, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: DASHBOARD_CAPS }));
+writeFileSync(
+  join(outDir, 'dossier.json'),
+  buildDossier(outDir, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: DASHBOARD_CAPS }),
+);
 
 const dollars = (n: number): string => `$${Math.round(n).toLocaleString('en-US')}`;
+const f = radar.fit;
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols in the snapshot, ${snapshot.watchlist.length} on the watchlist, ${board.length} ranked (${radar.early_size} found below the floor), ${radar.live_size} live-token protocols set aside\n` +
-    `token radar: implied value ${dollars(radar.totals.max_implied_usd)} at rank 1, ${dollars(board[board.length - 1]!.implied_value_usd)} at rank ${board.length}, median ${dollars(radar.totals.median_implied_usd)}\n` +
+  `token radar: ${snapshot.protocols.length} protocols in the snapshot, ${snapshot.watchlist.length} on the watchlist, ${board.length} ranked, ${radar.lane_total} accounted for in ${radar.lanes.length} lanes\n` +
+    `token radar: fitted on ${f.n_calibration} token-bearing rows; held-out R^2 ${f.folds.map((x) => x.r2.toFixed(3)).join(' / ')}, median APE ${f.median_ape_pct.toFixed(1)}%, sigma ${f.sigma_log}\n` +
+    `token radar: implied value ${dollars(board[0]!.implied_value_usd)} at rank 1, ${dollars(board[board.length - 1]!.implied_value_usd)} at rank ${board.length}, median ${dollars(radar.totals.median_implied_usd)}\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${dashboardFiles.length} files), screenshots/ (${shots.length} images) and dossier.json to ${outDir}\n`,
 );
